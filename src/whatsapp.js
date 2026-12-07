@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFile } = require('child_process');
 const QRCode = require('qrcode');
 const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 const config = require('./config');
@@ -24,6 +24,8 @@ const state = {
 
 let client = null;
 let restartTimer = null;
+let startedAt = 0;
+const secs = () => `${Math.round((Date.now() - startedAt) / 1000)} s`;
 
 function setStatus(status, extra = {}) {
   Object.assign(state, { status, since: new Date() }, extra);
@@ -36,7 +38,46 @@ const profileDir = path.join(config.waAuthDir, 'session');
 // A Chrome left over from an earlier run (app closed without stopping Chrome, or a second copy of the app)
 // keeps the profile locked, and the new Chrome exits at once: "Target closed" / "browser is already running".
 // Close such Chromes (only ones using OUR profile folder) and remove stale lock files before starting.
-function closeLeftoverChrome() {
+//
+// Looking for Chrome processes is slow on Windows (PowerShell takes 5-20 s to start), so it is only done
+// when the profile is really locked: a running Chrome keeps "lockfile" open, so it cannot be deleted.
+const LOCK_FILES = ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'lockfile'];
+
+function removeLockFiles() {
+  let locked = false;
+  for (const f of LOCK_FILES) {
+    try {
+      fs.rmSync(path.join(profileDir, f), { force: true });
+    } catch {
+      locked = true; // still open: a Chrome is using the profile
+    }
+  }
+  return locked;
+}
+
+function profileInUse() {
+  if (process.platform === 'win32') return removeLockFiles();
+  // Linux/macOS: SingletonLock is a link to "host-pid"; it is in use if that process is alive.
+  try {
+    const target = fs.readlinkSync(path.join(profileDir, 'SingletonLock'));
+    const pid = Number(target.split('-').pop());
+    if (pid && pid !== process.pid) { process.kill(pid, 0); return true; }
+  } catch { /* no lock, or the process is gone */ }
+  return false;
+}
+
+function run(cmd, args, timeout) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { encoding: 'utf8', timeout, windowsHide: true }, (err, out) => (err ? reject(err) : resolve(out)));
+  });
+}
+
+async function closeLeftoverChrome() {
+  if (!profileInUse()) {
+    removeLockFiles();
+    return 0;
+  }
+  console.log('[whatsapp] the WhatsApp login is in use by another Chrome; closing it...');
   let killed = 0;
   try {
     if (process.platform === 'win32') {
@@ -44,10 +85,11 @@ function closeLeftoverChrome() {
       const ps = `$d='${dir}'; Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='chrome-headless-shell.exe'" | `
         + "Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($d) } | "
         + 'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $_.ProcessId }';
-      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', timeout: 30000, windowsHide: true });
+      const out = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], 60000);
       killed = out.split(/\s+/).filter(Boolean).length;
+      if (killed) await new Promise((r) => setTimeout(r, 1500)); // let Windows release the files
     } else {
-      const out = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+      const out = await run('ps', ['-eo', 'pid=,args='], 15000);
       for (const line of out.split('\n')) {
         const m = /^\s*(\d+)\s+(.*)$/.exec(line);
         if (!m || Number(m[1]) === process.pid || !m[2].includes(`--user-data-dir=${profileDir}`)) continue;
@@ -58,9 +100,7 @@ function closeLeftoverChrome() {
     console.warn(`[whatsapp] could not check for leftover Chrome: ${err.message}`);
   }
   if (killed) console.log(`[whatsapp] closed ${killed} leftover Chrome process(es) that were holding the WhatsApp login`);
-  for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'lockfile']) {
-    try { fs.rmSync(path.join(profileDir, f), { force: true }); } catch { /* still in use or not there */ }
-  }
+  removeLockFiles();
   return killed;
 }
 
@@ -95,7 +135,7 @@ function createClient() {
 
   c.on('loading_screen', (percent, message) => {
     state.loading = `${percent}%${message ? ` ${message}` : ''}`;
-    console.log(`[whatsapp] loading ${state.loading}`);
+    console.log(`[whatsapp] loading ${state.loading} (${secs()})`);
   });
 
   c.on('qr', async (qr) => {
@@ -107,7 +147,10 @@ function createClient() {
     }
   });
 
-  c.on('authenticated', () => setStatus('authenticating', { qrDataUrl: null }));
+  c.on('authenticated', () => {
+    console.log(`[whatsapp] login restored after ${secs()}`);
+    setStatus('authenticating', { qrDataUrl: null });
+  });
 
   c.on('auth_failure', (msg) => {
     setStatus('error', { lastError: `Login failed: ${msg}`, qrDataUrl: null });
@@ -116,6 +159,7 @@ function createClient() {
 
   c.on('ready', () => {
     const info = c.info || {};
+    console.log(`[whatsapp] ready ${secs()} after start`);
     setStatus('ready', {
       loading: null,
       qrDataUrl: null,
@@ -136,7 +180,8 @@ async function start() {
   if (config.waDisabled) return;
   clearTimeout(restartTimer);
   setStatus('starting', { qrDataUrl: null, loading: null });
-  closeLeftoverChrome();
+  startedAt = Date.now();
+  await closeLeftoverChrome();
   client = createClient();
   try {
     await client.initialize();
